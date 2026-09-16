@@ -1,0 +1,10 @@
+.env
+.env.*
+!.env.example
+model_cache/
+vector_store/
+evaluation/reports/
+__pycache__/
+**/__pycache__/
+.venv/
+venv/
