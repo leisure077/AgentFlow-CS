@@ -9,8 +9,11 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
+import re
 import threading
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +57,10 @@ class LongTermMemory:
             raise ValueError("索引维度必须与 Embedding 模型一致")
         self.cache_dir = os.getenv("EMBEDDING_CACHE_DIR", "./model_cache")
         self.query_prefix = os.getenv("EMBEDDING_QUERY_PREFIX", "为这个句子生成表示以用于检索相关文章：")
+        self.retrieval_mode = os.getenv("RETRIEVAL_MODE", "hybrid")
+        self.lexical_weight = float(os.getenv("HYBRID_LEXICAL_WEIGHT", "0.15"))
+        if self.lexical_weight < 0:
+            raise ValueError("HYBRID_LEXICAL_WEIGHT 不能为负数")
         self._model = None
         self._model_lock = threading.Lock()
         self._kb_fingerprint = None
@@ -138,37 +145,75 @@ class LongTermMemory:
             doc_ids.append(doc_id)
         return doc_ids
 
-    def search(self, query: str, top_k: int = 5) -> list[dict]:
-        """语义相似度检索"""
+    @staticmethod
+    def _lexical_tokens(text: str) -> list[str]:
+        """提取英文词和中文二/三元组，避免为小型知识库增加分词依赖。"""
+        text = text.lower()
+        tokens = re.findall(r"[a-z0-9]+", text)
+        for sequence in re.findall(r"[\u4e00-\u9fff]+", text):
+            if len(sequence) == 1:
+                tokens.append(sequence)
+            else:
+                tokens.extend(sequence[i:i + 2] for i in range(len(sequence) - 1))
+                tokens.extend(sequence[i:i + 3] for i in range(len(sequence) - 2))
+        return tokens
+
+    def _lexical_scores(self, query: str) -> list[float]:
+        """在当前文档上计算轻量 BM25 分数。"""
+        corpus = [self._lexical_tokens(doc["content"]) for doc in self._documents]
+        query_terms = Counter(self._lexical_tokens(query))
+        document_frequency = Counter(term for tokens in corpus for term in set(tokens))
+        avg_length = sum(map(len, corpus)) / len(corpus)
+        scores = []
+        for tokens in corpus:
+            frequencies = Counter(tokens)
+            length_norm = 1 - 0.75 + 0.75 * len(tokens) / avg_length
+            score = 0.0
+            for term, query_frequency in query_terms.items():
+                frequency = frequencies.get(term, 0)
+                if not frequency:
+                    continue
+                inverse_frequency = math.log(1 + (len(corpus) - document_frequency[term] + 0.5) /
+                                             (document_frequency[term] + 0.5))
+                score += query_frequency * inverse_frequency * frequency * 2.2 / (frequency + 1.2 * length_norm)
+            scores.append(score)
+        return scores
+
+    def search(self, query: str, top_k: int = 5, mode: str | None = None) -> list[dict]:
+        """执行语义检索，或融合余弦相似度与归一化中文 BM25 分数。"""
         if not self._documents or top_k <= 0:
             return []
 
         query_vec = self._encode([query], query=True)
-        scores, indices = self._index.search(query_vec, min(top_k, len(self._documents)))
+        semantic_scores, indices = self._index.search(query_vec, len(self._documents))
+        semantic_by_index = {int(index): float(score) for score, index in zip(semantic_scores[0], indices[0])}
+        selected_mode = mode or self.retrieval_mode
+        if selected_mode not in {"semantic", "hybrid"}:
+            raise ValueError(f"不支持的检索模式：{selected_mode}")
+
+        lexical_scores = self._lexical_scores(query)
+        lexical_maximum = max(lexical_scores) or 1.0
+        if selected_mode == "semantic":
+            ranked_indices = [int(index) for index in indices[0]]
+        else:
+            ranked_indices = sorted(
+                range(len(self._documents)),
+                key=lambda index: semantic_by_index[index] +
+                self.lexical_weight * lexical_scores[index] / lexical_maximum,
+                reverse=True,
+            )
 
         results = []
-        for score, idx in zip(scores[0], indices[0]):
-            if idx < 0 or idx >= len(self._documents):
-                continue
+        for idx in ranked_indices[:min(top_k, len(self._documents))]:
             doc = self._documents[idx].copy()
-            doc["score"] = float(score)
+            doc["score"] = (semantic_by_index[idx] if selected_mode == "semantic" else
+                            semantic_by_index[idx] +
+                            self.lexical_weight * lexical_scores[idx] / lexical_maximum)
+            doc["semantic_score"] = semantic_by_index[idx]
+            doc["lexical_score"] = lexical_scores[idx]
             results.append(doc)
 
         return results
-
-    def _fallback_search(self, query: str, top_k: int) -> list[dict]:
-        """当FAISS不可用时的关键词回退搜索"""
-        scored = []
-        query_terms = set(query.lower().split())
-
-        for doc in self._documents:
-            content_lower = doc["content"].lower()
-            score = sum(1 for term in query_terms if term in content_lower)
-            if score > 0:
-                scored.append((score, doc))
-
-        scored.sort(key=lambda x: x[0], reverse=True)
-        return [doc for _, doc in scored[:top_k]]
 
     def save(self):
         """持久化索引到磁盘"""
