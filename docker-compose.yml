@@ -27,6 +27,8 @@ services:
       - EMBEDDING_MODEL=${EMBEDDING_MODEL:-BAAI/bge-small-zh-v1.5}
       - EMBEDDING_CACHE_DIR=/app/model_cache
       - EMBEDDING_THREADS=${EMBEDDING_THREADS:-2}
+      - RETRIEVAL_MODE=${RETRIEVAL_MODE:-hybrid}
+      - HYBRID_LEXICAL_WEIGHT=${HYBRID_LEXICAL_WEIGHT:-0.15}
       - FAISS_INDEX_PATH=/app/vector_store/bge_small_zh_v1_5.index
       - KNOWLEDGE_BASE_DIR=/app/data/knowledge_base
       - REDIS_URL=redis://redis:6379/0
